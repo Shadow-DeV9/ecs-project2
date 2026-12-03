@@ -14,7 +14,7 @@ module "alb" {
 module "ecs" {
   source = "./modules/ecs"
 
-  ecr_uri               = module.ecr.uri
+  ecr_uri               = data.aws_ecr_repository.main.repository_url
   image_tag             = var.image_tag
   execution_role_arn    = module.iam.role_arn
   vpc_id                = module.vpc.vpc_id
@@ -24,8 +24,8 @@ module "ecs" {
   subnet_b_id           = module.vpc.subnet_b_id
 }
 
-module "ecr" {
-  source = "./modules/ecr"
+data "aws_ecr_repository" "main" {
+  name = "getsugatensho"
 }
 
 module "iam" {

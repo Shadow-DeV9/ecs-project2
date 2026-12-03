@@ -7,30 +7,67 @@ permissions:
   id-token: write
   contents: read
 
+# Prevent destroy and deployment workflows from running simultaneously
+concurrency:
+  group: ecs-terraform-deployment
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-north-1
+  TERRAFORM_VERSION: 1.15.7
+
 jobs:
-    terraform:
-      runs-on: ubuntu-latest
+  # JOB 1: Destroy main infrastructure
+  destroy-infrastructure:
+    name: Destroy Infrastructure
+    runs-on: ubuntu-latest
 
-      steps:
-        - name : Checkout code
-          uses: actions/checkout@v6
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
 
-        - name: Configure AWS credentials
-          uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
-          with:
-            role-to-assume: arn:aws:iam::343918153740:role/github-actions-oidc-role
-            role-session-name: github-actions
-            aws-region: eu-north-1
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          role-to-assume: arn:aws:iam::343918153740:role/github-actions-oidc-role
+          role-session-name: github-actions
+          aws-region: ${{ env.AWS_REGION }}
 
-        - name: Setup Terraform
-          uses: hashicorp/setup-terraform@v2
-          with:
-            terraform_version: 1.15.7
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
 
-        - name: Terraform Init
-          working-directory: ./infra
-          run: terraform init
+      - name: Terraform Init
+        run: terraform -chdir=infra init
 
-        - name: Terraform Destroy
-          working-directory: ./infra
-          run: terraform destroy -auto-approve
+      - name: Terraform Destroy
+        run: terraform -chdir=infra destroy -auto-approve
+
+  # JOB 2: Destroy ECR
+  destroy-ecr:
+    name: Destroy ECR
+    runs-on: ubuntu-latest
+    needs: destroy-infrastructure
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          role-to-assume: arn:aws:iam::343918153740:role/github-actions-oidc-role
+          role-session-name: github-actions
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Terraform Init
+        run: terraform -chdir=ecr init
+
+      - name: Terraform Destroy
+        run: terraform -chdir=ecr destroy -auto-approve

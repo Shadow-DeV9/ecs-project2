@@ -1,41 +1,144 @@
-
-name: CI
+name: ECS Deployment
 
 on:
   push:
     branches:
       - master
+  workflow_dispatch:
 
 permissions:
   id-token: write
   contents: read
 
+# Prevent simultaneous Terraform deployments
+concurrency:
+  group: ecs-terraform-deployment
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-north-1
+  TERRAFORM_VERSION: 1.15.7
+
 jobs:
-  build:
+  # JOB 1: Create ECR repository
+  create-ecr:
+    name: Create ECR
     runs-on: ubuntu-latest
 
-    steps:
-      - name: Say hello
-        run: echo "GitHub Actions is working!"
+    outputs:
+      repository_url: ${{ steps.ecr-output.outputs.repository_url }}
 
+    steps:
       - name: Checkout code
         uses: actions/checkout@v6
-
-      - name: Build Docker image
-        run: docker build -t ecs-health-app:${{ github.sha }} ./app
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
         with:
           role-to-assume: arn:aws:iam::343918153740:role/github-actions-oidc-role
           role-session-name: github-actions
-          aws-region: eu-north-1
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Terraform Init
+        run: terraform -chdir=ecr init
+
+      - name: Terraform Plan
+        run: terraform -chdir=ecr plan -out=tfplan
+
+      - name: Terraform Apply
+        run: terraform -chdir=ecr apply -auto-approve tfplan
+
+      - name: Get ECR repository URI
+        id: ecr-output
+        run: |
+          REPOSITORY_URL=$(terraform -chdir=ecr output -raw uri)
+          echo "repository_url=$REPOSITORY_URL" >> "$GITHUB_OUTPUT"
+
+  # JOB 2: Build and push Docker image
+  build-and-push:
+    name: Build and Push Docker Image
+    runs-on: ubuntu-latest
+    needs: create-ecr
+
+    env:
+      ECR_REPOSITORY_URI: ${{ needs.create-ecr.outputs.repository_url }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          role-to-assume: arn:aws:iam::343918153740:role/github-actions-oidc-role
+          role-session-name: github-actions
+          aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to Amazon ECR
         uses: aws-actions/amazon-ecr-login@v2
 
+      - name: Build Docker image
+        run: docker build -t ecs-health-app:${{ github.sha }} ./app
+
       - name: Tag Docker image
-        run: docker tag ecs-health-app:${{ github.sha }} 343918153740.dkr.ecr.eu-north-1.amazonaws.com/getsugatensho:${{ github.sha }}
+        run: |
+          docker tag ecs-health-app:${{ github.sha }} \
+            ${{ env.ECR_REPOSITORY_URI }}:${{ github.sha }}
 
       - name: Push Docker image to ECR
-        run: docker push 343918153740.dkr.ecr.eu-north-1.amazonaws.com/getsugatensho:${{ github.sha }}
+        run: |
+          docker push ${{ env.ECR_REPOSITORY_URI }}:${{ github.sha }}
+
+  # JOB 3: Deploy remaining infrastructure
+  deploy-infrastructure:
+    name: Deploy Infrastructure
+    runs-on: ubuntu-latest
+    needs: build-and-push
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          role-to-assume: arn:aws:iam::343918153740:role/github-actions-oidc-role
+          role-session-name: github-actions
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Terraform Init
+        run: terraform -chdir=infra init
+
+      - name: Terraform Plan
+        run: |
+          terraform -chdir=infra plan \
+            -var="image_tag=${{ github.sha }}" \
+            -out=tfplan
+
+      - name: Terraform Apply
+        run: terraform -chdir=infra apply -auto-approve tfplan
+
+      - name: Application Health Check
+        run: |
+          for i in {1..12}; do
+            if curl --silent --show-error --fail https://tm.shoshin.org.uk/health; then
+              echo "Health check passed!"
+              exit 0
+            fi
+
+            echo "Application not ready yet. Waiting 15 seconds..."
+            sleep 15
+          done
+
+          echo "Health check failed after waiting."
+          exit 1
